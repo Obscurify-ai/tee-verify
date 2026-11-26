@@ -156,6 +156,9 @@ impl ToolText {
         let role = |m: &Value| m.get("role").and_then(Value::as_str).unwrap_or("user").to_string();
         let mut out: Vec<(String, String)> = Vec::new();
         let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        // What an INVALID_TOOL_CALL said was wrong, by call id: the app can't run that call (it
+        // answers "no such tool"), so its result is this instead, for the model to fix.
+        let mut invalid: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let push = |out: &mut Vec<(String, String)>, role: &str, content: String| match out.last_mut() {
             Some((r, c)) if r == role && role != "system" => {
                 c.push_str("\n\n");
@@ -183,10 +186,15 @@ impl ToolText {
                     for c in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
                         let f = c.get("function").unwrap_or(c);
                         let name = f.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let arguments = parse_args(f.get("arguments").unwrap_or(&Value::Null));
                         if let Some(id) = c.get("id").and_then(Value::as_str) {
                             names.insert(id.to_string(), name.to_string());
+                            if name == INVALID_TOOL_CALL {
+                                let error = arguments.get("error").and_then(Value::as_str).unwrap_or("The call couldn't be run.");
+                                invalid.insert(id.to_string(), error.to_string());
+                            }
                         }
-                        parts.push(self.call_block(name, &parse_args(f.get("arguments").unwrap_or(&Value::Null))));
+                        parts.push(self.call_block(name, &arguments));
                     }
                     let text = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n");
                     push(&mut out, "assistant", if text.is_empty() { "(no text)".into() } else { text });
@@ -195,11 +203,11 @@ impl ToolText {
                     let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
                     let name = names.get(id).cloned().or_else(|| m.get("name").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "tool".into());
                     let result = json!({ "name": name, "id": id }); // attribute values, JSON-escaped
-                    push(
-                        &mut out,
-                        "user",
-                        format!("<tool_result name={} id={}>\n{}\n</tool_result>", result["name"], result["id"], text_of(content)?),
-                    );
+                    let text = match invalid.get(id) {
+                        Some(error) => error.clone(),
+                        None => text_of(content)?,
+                    };
+                    push(&mut out, "user", format!("<tool_result name={} id={}>\n{}\n</tool_result>", result["name"], result["id"], text));
                 }
                 _ => push(&mut out, "user", text_of(content)?),
             }
@@ -210,7 +218,7 @@ impl ToolText {
     /// A parser for one reply. A call to a tool the request didn't offer is
     /// still returned; the app decides what to do with it.
     pub fn parser(&self) -> Parser {
-        Parser { open: self.open(), close: self.close(), buf: String::new(), all: String::new(), calls: Vec::new(), in_call: false, saw_call: false }
+        Parser { open: self.open(), close: self.close(), buf: String::new(), all: String::new(), calls: Vec::new(), in_call: false, saw_call: false, native: false }
     }
 }
 
@@ -230,6 +238,8 @@ pub struct Parser {
     calls: Vec<ToolCall>,
     in_call: bool,
     saw_call: bool,
+    /// A call in the model's own format began: nothing after it is shown.
+    native: bool,
 }
 
 /// The rest of a reply once it has ended.
@@ -241,23 +251,53 @@ pub struct Ending {
 }
 
 /// Markup a model writes when it falls back on its own tool-call format.
+const NATIVE_MARKERS: &[&str] = &["<tool_call", "<function_call", "<|tool_call", "<function=", "[tool_calls]"];
+
 fn looks_like_native_call(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    ["<tool_call", "<function_call", "<|tool_call", "<function=", "[tool_calls]"].iter().any(|m| lower.contains(m))
+    NATIVE_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Where a native-format call begins in `buf`, if one does: a marker that isn't the start of
+/// `open` (our own tag, whose first part looks the same).
+fn native_start(buf: &str, open: &str) -> Option<usize> {
+    let lower = buf.to_ascii_lowercase();
+    NATIVE_MARKERS
+        .iter()
+        .flat_map(|m| lower.match_indices(m).map(|(i, _)| i))
+        .filter(|&i| !open.starts_with(&buf[i..]) && !buf[i..].starts_with(open))
+        .min()
+}
+
+/// The longest tail of `buf` that could still grow into `marker` (ASCII case ignored).
+fn partial_tail(buf: &str, marker: &str) -> usize {
+    (1..marker.len().min(buf.len() + 1))
+        .rev()
+        .find(|&k| buf.is_char_boundary(buf.len() - k) && marker.as_bytes()[..k].eq_ignore_ascii_case(&buf.as_bytes()[buf.len() - k..]))
+        .unwrap_or(0)
 }
 
 impl Parser {
     /// Feed the next piece of the reply; returns the text that is safe to show
     /// now. Text after the first call is not shown (it is usually the model
-    /// talking past its own call).
+    /// talking past its own call), nor is a call in the model's own format and
+    /// what follows it (it never runs: see [`Parser::finish`]).
     pub fn push(&mut self, text: &str) -> String {
         self.buf.push_str(text);
         self.all.push_str(text);
         let mut shown = String::new();
         loop {
             if !self.in_call {
+                let own = self.buf.find(&self.open);
+                if !self.saw_call && !self.native {
+                    if let Some(i) = native_start(&self.buf, &self.open).filter(|&i| own.is_none_or(|o| i < o)) {
+                        shown.push_str(&self.buf[..i]);
+                        self.buf.drain(..i);
+                        self.native = true;
+                    }
+                }
                 if let Some(i) = self.buf.find(&self.open) {
-                    if !self.saw_call {
+                    if !self.saw_call && !self.native {
                         shown.push_str(&self.buf[..i]);
                     }
                     self.buf.drain(..i + self.open.len());
@@ -265,16 +305,13 @@ impl Parser {
                     self.saw_call = true;
                     continue;
                 }
-                // Hold back a tail that could be the start of the opening tag.
-                let mut hold = 0;
-                for k in (1..self.open.len().min(self.buf.len() + 1)).rev() {
-                    if self.buf.is_char_boundary(self.buf.len() - k) && self.open.starts_with(&self.buf[self.buf.len() - k..]) {
-                        hold = k;
-                        break;
-                    }
+                // Hold back a tail that could be the start of the opening tag, or of a native call.
+                let mut hold = partial_tail(&self.buf, &self.open);
+                if !self.native {
+                    hold = NATIVE_MARKERS.iter().map(|m| partial_tail(&self.buf, m)).fold(hold, usize::max);
                 }
                 let cut = self.buf.len() - hold;
-                if !self.saw_call {
+                if !self.saw_call && !self.native {
                     shown.push_str(&self.buf[..cut]);
                 }
                 self.buf.drain(..cut);
@@ -297,7 +334,7 @@ impl Parser {
         if self.in_call {
             let raw = std::mem::take(&mut self.buf);
             self.calls.push(parse_call(&raw));
-        } else if !self.saw_call {
+        } else if !self.saw_call && !self.native {
             text = std::mem::take(&mut self.buf);
         }
         if self.calls.is_empty() && looks_like_native_call(&self.all) {
