@@ -358,13 +358,20 @@ fn parse_call(raw: &str) -> ToolCall {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         let f = v.get("function");
         let name = v.get("name").or_else(|| v.get("tool")).or_else(|| f.and_then(|f| f.get("name"))).and_then(Value::as_str);
+        // Arguments under one of the usual keys, or else written next to the name.
         let args = v
             .get("arguments")
             .or_else(|| v.get("parameters"))
             .or_else(|| v.get("input"))
             .or_else(|| f.and_then(|f| f.get("arguments")))
             .cloned()
-            .unwrap_or_else(|| json!({}));
+            .unwrap_or_else(|| {
+                let mut rest = v.as_object().cloned().unwrap_or_default();
+                for k in ["name", "tool", "function", "type", "id"] {
+                    rest.remove(k);
+                }
+                Value::Object(rest)
+            });
         if let Some(name) = name.filter(|n| !n.is_empty()) {
             return ToolCall { name: name.to_string(), arguments: parse_args(&args) };
         }
