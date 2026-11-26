@@ -55,6 +55,10 @@ enum Command {
         /// Sent as reasoning_effort, e.g. none for a model's plain variant.
         #[arg(long)]
         reasoning_effort: Option<String>,
+        /// Sent as max_tokens. A private session's secret as the key needs it: the server
+        /// can't add a limit to an encrypted body, so the session states its own.
+        #[arg(long)]
+        max_tokens: Option<u32>,
         #[arg(long, default_value = "https://obscurify.ai/v1")]
         base: String,
         /// Save the reply bytes, receipt, attestation, nonce and plain request here.
@@ -115,9 +119,9 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Command::Chat { api_key, model, prompt, system, reasoning_effort, base, save } => {
+        Command::Chat { api_key, model, prompt, system, reasoning_effort, max_tokens, base, save } => {
             let ask = Ask { api_key: &api_key, model: &model, base: base.trim_end_matches('/') };
-            match encrypted_chat(&ask, system.as_deref(), &prompt, reasoning_effort.as_deref(), &options, cli.json).await {
+            match encrypted_chat(&ask, system.as_deref(), &prompt, reasoning_effort.as_deref(), max_tokens, &options, cli.json).await {
                 Ok(evidence) => {
                     if let Some(dir) = save {
                         if let Err(e) = save_evidence(&dir, &evidence) {
@@ -177,6 +181,7 @@ async fn encrypted_chat(
     system: Option<&str>,
     prompt: &str,
     reasoning_effort: Option<&str>,
+    max_tokens: Option<u32>,
     options: &Options,
     quiet: bool,
 ) -> Result<Evidence, Refused> {
@@ -218,6 +223,9 @@ async fn encrypted_chat(
         "stream": true,
         "stream_options": {"include_usage": true},
     });
+    if let Some(n) = max_tokens {
+        request["max_tokens"] = n.into();
+    }
     if let Some(effort) = reasoning_effort {
         request["reasoning_effort"] = effort.into();
     }

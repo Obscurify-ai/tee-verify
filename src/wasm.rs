@@ -132,3 +132,54 @@ pub fn strip_keepalives(body: Vec<u8>) -> Vec<u8> {
 }
 
 use serde::Serialize;
+
+/// Tool calling as text for encrypted chats (`tooltext`): one per conversation.
+#[wasm_bindgen]
+pub struct ToolText(crate::tooltext::ToolText);
+
+#[wasm_bindgen]
+impl ToolText {
+    /// A new random tag, or the one saved with a conversation.
+    #[wasm_bindgen(constructor)]
+    pub fn new(tag: Option<String>) -> Result<ToolText, JsValue> {
+        match tag {
+            Some(t) => crate::tooltext::ToolText::with_tag(&t).map(ToolText).map_err(js_err),
+            None => Ok(ToolText(crate::tooltext::ToolText::new())),
+        }
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn tag(&self) -> String {
+        self.0.tag().to_string()
+    }
+
+    /// An OpenAI chat request (JSON) -> its messages as `[{role, content}]` JSON, tools in the text.
+    #[wasm_bindgen(js_name = toTextMessages)]
+    pub fn to_text_messages(&self, request_json: &str) -> Result<String, JsValue> {
+        let body: serde_json::Value = serde_json::from_str(request_json).map_err(js_err)?;
+        let messages = self.0.to_text_messages(&body).map_err(js_err)?;
+        Ok(serde_json::Value::Array(messages).to_string())
+    }
+
+    /// A parser for one reply.
+    pub fn parser(&self) -> ToolTextParser {
+        ToolTextParser(Some(self.0.parser()))
+    }
+}
+
+#[wasm_bindgen]
+pub struct ToolTextParser(Option<crate::tooltext::Parser>);
+
+#[wasm_bindgen]
+impl ToolTextParser {
+    /// Feed the next piece of the answer; returns the text safe to show now.
+    pub fn push(&mut self, text: &str) -> Result<String, JsValue> {
+        self.0.as_mut().map(|p| p.push(text)).ok_or_else(|| js_err("this reply has ended"))
+    }
+
+    /// The answer has ended: `{"text", "calls": [{"name", "arguments"}]}` as JSON.
+    pub fn finish(&mut self) -> Result<String, JsValue> {
+        let p = self.0.take().ok_or_else(|| js_err("this reply has ended"))?;
+        serde_json::to_string(&p.finish()).map_err(js_err)
+    }
+}

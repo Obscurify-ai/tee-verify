@@ -4,6 +4,7 @@
 mod canonical;
 mod collateral;
 pub mod e2ee;
+pub mod tooltext;
 #[cfg(feature = "wasm")]
 mod wasm;
 
