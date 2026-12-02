@@ -92,6 +92,7 @@ async fn main() -> ExitCode {
         pccs_url: cli.pccs.clone(),
         base_rpc_url: (cli.base_rpc != "off").then(|| cli.base_rpc.clone()),
         now_secs: None,
+        expected_boot: None,
     };
     let evidence = match cli.command {
         Command::Check { body, receipt, attestation, nonce, request } => {

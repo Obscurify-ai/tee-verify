@@ -79,6 +79,9 @@ pub struct Options {
     /// Current time in seconds since 1970, for certificate and TCB validity.
     /// `None` reads the clock.
     pub now_secs: Option<u64>,
+    /// Optional 64-hex `sha256(mr_td || rt_mr0 || rt_mr1 || rt_mr2)` pin covering
+    /// the TDX virtual firmware, kernel, cmdline and initrd (`guest_os` check).
+    pub expected_boot: Option<String>,
 }
 
 impl Default for Options {
@@ -87,6 +90,7 @@ impl Default for Options {
             pccs_url: PHALA_PCCS_URL.to_string(),
             base_rpc_url: Some(BASE_RPC_URL.to_string()),
             now_secs: None,
+            expected_boot: None,
         }
     }
 }
@@ -127,6 +131,11 @@ pub struct Report {
     pub compose_hash: Option<String>,
     pub app_id: Option<String>,
     pub os_image_hash: Option<String>,
+    pub boot_digest: Option<String>,
+    pub mr_td: Option<String>,
+    pub rt_mr0: Option<String>,
+    pub rt_mr1: Option<String>,
+    pub rt_mr2: Option<String>,
     /// Declared by the workload, not measured.
     pub source_repo: Option<String>,
     pub source_commit: Option<String>,
@@ -424,6 +433,11 @@ pub struct AttestationReport {
     pub compose_hash: Option<String>,
     pub app_id: Option<String>,
     pub os_image_hash: Option<String>,
+    pub boot_digest: Option<String>,
+    pub mr_td: Option<String>,
+    pub rt_mr0: Option<String>,
+    pub rt_mr1: Option<String>,
+    pub rt_mr2: Option<String>,
     pub source_repo: Option<String>,
     pub source_commit: Option<String>,
 }
@@ -474,6 +488,11 @@ pub async fn verify_attestation(attestation_json: &str, nonce: &str, options: &O
         compose_hash: report.compose_hash,
         app_id: report.app_id,
         os_image_hash: report.os_image_hash,
+        boot_digest: report.boot_digest,
+        mr_td: report.mr_td,
+        rt_mr0: report.rt_mr0,
+        rt_mr1: report.rt_mr1,
+        rt_mr2: report.rt_mr2,
         source_repo: report.source_repo,
         source_commit: report.source_commit,
     }
@@ -647,6 +666,16 @@ async fn attestation_checks(
             report.compose_hash = Some(hash.clone());
             report.app_id = payloads.get("app-id").map(hex::encode);
             report.os_image_hash = payloads.get("os-image-hash").map(hex::encode);
+            let mut boot_hasher = Sha256::new();
+            boot_hasher.update(td.mr_td);
+            boot_hasher.update(td.rt_mr0);
+            boot_hasher.update(td.rt_mr1);
+            boot_hasher.update(td.rt_mr2);
+            report.boot_digest = Some(hex::encode(boot_hasher.finalize()));
+            report.mr_td = Some(hex::encode(td.mr_td));
+            report.rt_mr0 = Some(hex::encode(td.rt_mr0));
+            report.rt_mr1 = Some(hex::encode(td.rt_mr1));
+            report.rt_mr2 = Some(hex::encode(td.rt_mr2));
             report.source_repo = att["source_provenance"]["repo_url"].as_str().map(String::from);
             report.source_commit = att["source_provenance"]["repo_commit"].as_str().map(String::from);
             compose_hash = Some(hash.clone());
@@ -712,4 +741,27 @@ async fn attestation_checks(
     .await;
     checks.push("approved_release", "That configuration is an approved gateway release", release);
 
+    // 6b. Optional hardware boot-chain pin (TDX virtual firmware + kernel + initrd: MRTD + RTMR0-2).
+    if let Some(expected_raw) = &options.expected_boot {
+        let expected = expected_raw.trim().to_ascii_lowercase();
+        checks.push(
+            "guest_os",
+            "The machine booted the pinned TDX firmware and guest OS",
+            match (verified_td.as_ref().or(quote.as_ref().and_then(report_body)), report.boot_digest.as_deref()) {
+                _ if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    fail("expected_boot must be 64 hex characters")
+                }
+                (Some(td), _) if td.td_attributes[0] & 0x01 != 0 => {
+                    fail("TD debug attribute is set: host can read guest memory")
+                }
+                (Some(_), Some(actual)) if actual == expected => {
+                    Ok(format!("sha256(MRTD || RTMR0..2) = {actual}"))
+                }
+                (Some(_), Some(actual)) => {
+                    fail(format!("boot registers hash to {actual}, pinned {expected}"))
+                }
+                _ => fail("the attestation has no readable TDX boot registers"),
+            },
+        );
+    }
 }

@@ -2,7 +2,7 @@
 
 use wasm_bindgen::prelude::*;
 
-fn options(pccs_url: Option<String>, base_rpc_url: Option<String>) -> crate::Options {
+fn options(pccs_url: Option<String>, base_rpc_url: Option<String>, expected_boot: Option<String>) -> crate::Options {
     crate::Options {
         pccs_url: pccs_url.unwrap_or_else(|| crate::PHALA_PCCS_URL.to_string()),
         base_rpc_url: match base_rpc_url {
@@ -11,6 +11,7 @@ fn options(pccs_url: Option<String>, base_rpc_url: Option<String>) -> crate::Opt
             None => Some(crate::BASE_RPC_URL.to_string()),
         },
         now_secs: None,
+        expected_boot: expected_boot.filter(|s| !s.is_empty()),
     }
 }
 
@@ -27,8 +28,9 @@ pub async fn verify_attestation(
     nonce: String,
     pccs_url: Option<String>,
     base_rpc_url: Option<String>,
+    expected_boot: Option<String>,
 ) -> Result<JsValue, JsValue> {
-    let report = crate::verify_attestation(&attestation_json, &nonce, &options(pccs_url, base_rpc_url)).await;
+    let report = crate::verify_attestation(&attestation_json, &nonce, &options(pccs_url, base_rpc_url, expected_boot)).await;
     report
         .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
         .map_err(js_err)
@@ -105,7 +107,7 @@ pub async fn verify_tee_reply(
     base_rpc_url: Option<String>,
     request: Option<Vec<u8>>,
 ) -> Result<JsValue, JsValue> {
-    let options = options(pccs_url, base_rpc_url);
+    let options = options(pccs_url, base_rpc_url, None);
     let evidence = crate::Evidence {
         body,
         receipt_json,

@@ -24,6 +24,7 @@ fn offline() -> Options {
         pccs_url: "http://127.0.0.1:9".into(),
         base_rpc_url: None,
         now_secs: None,
+        expected_boot: None,
     }
 }
 
@@ -148,6 +149,23 @@ async fn garbage_is_a_failure_not_a_panic() {
     let report = verify(&e, &offline()).await;
     assert!(!report.verified);
     assert_eq!(report.checks.len(), 7);
+}
+
+#[tokio::test]
+async fn pinned_boot_digest_passes_exact_match_and_fails_mismatch() {
+    let base = verify(&evidence(), &offline()).await;
+    let boot = base.boot_digest.clone().expect("boot_digest extracted from TDReport10");
+    assert_eq!(boot.len(), 64);
+
+    let mut ok_opts = offline();
+    ok_opts.expected_boot = Some(boot);
+    let ok_report = verify(&evidence(), &ok_opts).await;
+    assert_eq!(status(&ok_report, "guest_os"), Status::Pass);
+
+    let mut bad_opts = offline();
+    bad_opts.expected_boot = Some("0".repeat(64));
+    let bad_report = verify(&evidence(), &bad_opts).await;
+    assert_eq!(status(&bad_report, "guest_os"), Status::Fail);
 }
 
 #[tokio::test]
