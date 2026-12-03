@@ -14,6 +14,29 @@ use dcap_qvl::quote::Quote;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha384};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+const RELEASE_CACHE_TTL_SECS: u64 = 600;
+
+fn shared_client() -> reqwest::Client {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+        CLIENT.get_or_init(reqwest::Client::new).clone()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        reqwest::Client::new()
+    }
+}
+
+type ReleaseKey = (String, String, String);
+
+fn release_cache() -> &'static Mutex<HashMap<ReleaseKey, (u64, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<ReleaseKey, (u64, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// The keepalive frame Obscurify's server may put between whole SSE frames
 /// while a model is thinking. It isn't part of the signed reply.
@@ -141,7 +164,7 @@ fn sha256_tagged(data: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(data)))
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
         (js_sys_now() / 1000.0) as u64
@@ -208,7 +231,7 @@ fn report_body(quote: &Quote) -> Option<&dcap_qvl::quote::TDReport10> {
 
 /// Run every check. Never errors: problems become failed or unchecked checks.
 pub async fn verify(evidence: &Evidence, options: &Options) -> Report {
-    let http = reqwest::Client::new();
+    let http = shared_client();
     verify_with_client(evidence, options, &http).await
 }
 
@@ -410,7 +433,7 @@ pub struct AttestationReport {
 /// `e2ee_key`: the keyset offers a secp256k1 encryption key. A client must not
 /// encrypt to any key but the one returned here.
 pub async fn verify_attestation(attestation_json: &str, nonce: &str, options: &Options) -> AttestationReport {
-    let http = reqwest::Client::new();
+    let http = shared_client();
     let doc = parse_json(attestation_json, "attestation report");
     let attestation = doc.as_ref().ok().map(|v| v.get("attestation").cloned().unwrap_or(Value::Null));
     let keyset = attestation.as_ref().map(|a| a["workload_keyset"].clone()).filter(|k| k.is_object());
@@ -645,6 +668,15 @@ async fn attestation_checks(
         if app_id.len() != 40 {
             return fail(format!("app id {app_id} isn't a contract address"));
         }
+        let cache_key = (rpc.clone(), app_id.clone(), hash.clone());
+        let now = now_secs();
+        if let Ok(guard) = release_cache().lock() {
+            if let Some((cached_at, detail)) = guard.get(&cache_key) {
+                if now.saturating_sub(*cached_at) < RELEASE_CACHE_TTL_SECS {
+                    return Ok(detail.clone());
+                }
+            }
+        }
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "eth_call",
             "params": [{"to": format!("0x{app_id}"), "data": format!("0x{ALLOWED_COMPOSE_HASHES}{hash}")}, "latest"],
@@ -661,7 +693,17 @@ async fn attestation_checks(
         };
         let word = result.trim_start_matches("0x");
         if word.len() == 64 && word.ends_with('1') && word[..63].bytes().all(|b| b == b'0') {
-            Ok(format!("contract 0x{app_id} on Base allows compose hash {hash}"))
+            let detail = format!("contract 0x{app_id} on Base allows compose hash {hash}");
+            if let Ok(mut guard) = release_cache().lock() {
+                if guard.len() >= 128 {
+                    guard.retain(|_, (at, _)| now.saturating_sub(*at) < RELEASE_CACHE_TTL_SECS);
+                    if guard.len() >= 128 {
+                        guard.clear();
+                    }
+                }
+                guard.insert(cache_key, (now_secs(), detail.clone()));
+            }
+            Ok(detail)
         } else {
             fail(format!("contract 0x{app_id} on Base doesn't allow compose hash {hash}"))
         }
